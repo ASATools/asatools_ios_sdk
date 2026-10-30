@@ -15,7 +15,8 @@ extension ASATools {
               let apiToken = self.apiToken,
               !self.isSyncingUserId,
               !self.isSyncingPurchases,
-              !(self.libInitialized && !self.attributionCompleted)
+              !(self.libInitialized && !self.attributionCompleted),
+              (self.userIdSyncNotBefore ?? .distantPast) <= Date()
         else {
             return false
         }
@@ -39,10 +40,16 @@ extension ASATools {
                       let responseJSON = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: AnyObject],
                       let status = responseJSON["status"] as? String,
                       status == "ok" else {
+                        // Callers retry from their completion, so the backoff has to be set before calling it.
+                        self.userIdSyncAttempts += 1
+                        let delay = min(pow(2.0, Double(self.userIdSyncAttempts)), 300.0)
+                        self.userIdSyncNotBefore = Date().addingTimeInterval(delay)
                         completion?(false)
                         return
                       }
 
+                self.userIdSyncAttempts = 0
+                self.userIdSyncNotBefore = nil
                 UserDefaults.standard.set(newUserId, forKey: ASATools.userIdDefaultsKey)
                 UserDefaults.standard.removeObject(forKey: ASATools.newUserIdDefaultsKey)
                 completion?(true)

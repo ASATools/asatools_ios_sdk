@@ -13,7 +13,7 @@ import UIKit
 
 public class ASATools: NSObject {
     @objc public static let instance = ASATools()
-    internal static let libVersion = "1.4.6"
+    internal static let libVersion = "1.5.3"
     
     private static let attributionCompletedDefaultsKey = "asa_attribution_completed"
     private static let installDateDefaultsKey = "asa_attribution_install_date"
@@ -32,8 +32,26 @@ public class ASATools: NSObject {
     internal let queue = DispatchQueue(label: "asatools", qos: .utility)
     internal var isSyncingPurchases: Bool = false
     internal var isSyncingUserId: Bool = false
+    internal var userIdSyncAttempts = 0
+    internal var userIdSyncNotBefore: Date?
     internal var apiToken: String? = nil
     internal var storeKit2ListenerTask: Any? = nil
+    internal var storeKit2BackfillTask: Any? = nil
+    internal var storeKit2BackfillRunning = false
+    internal var lastStoreKit2BackfillDate: Date?
+    internal let storeKit2BackfillMinInterval: TimeInterval = 60.0
+    internal let storeKit2BackfillInstallDateGrace: TimeInterval = 24 * 60 * 60
+    internal var foregroundObserver: Any? = nil
+    internal var purchaseSyncGeneration = 0
+    internal var purchaseRetrySessionAttempts: [String: Int] = [:]
+    internal var purchaseRetryNotBefore: [String: Date] = [:]
+    internal var purchaseRetryTimerArmed = false
+    internal var purchaseTransportAttempts = 0
+    internal var purchaseTransportNotBefore: Date?
+    internal var receiptLoadAttempts: [String: Int] = [:]
+    internal var receiptLoadScheduled = false
+    internal let maxReceiptLoadAttempts = 5
+    internal let maxPurchaseRejections = 10
     internal lazy var purchasedEvents: [ASAToolsPurchaseEvent] = {
         return getPurchaseEvents() ?? []
     }()
@@ -70,7 +88,9 @@ public class ASATools: NSObject {
             } else {
                 UserDefaults.standard.set(newValue, forKey: ASATools.newUserIdDefaultsKey)
                 self.queue.async {
-                    _ = self.syncNewUserIdIfNeeded(completion: nil)
+                    _ = self.syncNewUserIdIfNeeded(completion: { _ in
+                        self.scheduleSyncPurchasedEvents()
+                    })
                 }
             }
         }
@@ -134,20 +154,23 @@ public class ASATools: NSObject {
 
         self.queue.async {
             if self.libInitialized {
+                self.scheduleSyncPurchasedEvents()
                 return
             }
 
             self.libInitialized = true
             self.apiToken = apiToken
             
-            if self.syncNewUserIdIfNeeded(completion: { completed in
+            if self.syncNewUserIdIfNeeded(completion: { _ in
                 self.attribute(apiToken: apiToken, completion: completion)
             }) {
                 return
             }
 
+            // Purchases observed before attribution finishes still need to upload.
+            self.scheduleSyncPurchasedEvents()
+
             if self.attributionCompleted {
-                self.syncPurchasedEvents()
                 #if DEBUG
                 print("ASATools: loading stored attribution")
                 #endif
@@ -156,9 +179,7 @@ public class ASATools: NSObject {
 
             if #available(iOS 14.3, macOS 11.1, *) {
                 self.attributeWith(apiToken: apiToken) { response, error in
-                    if response != nil {
-                        self.syncPurchasedEvents()
-                    }
+                    self.scheduleSyncPurchasedEvents()
                     
                     DispatchQueue.main.async {
                         #if DEBUG
