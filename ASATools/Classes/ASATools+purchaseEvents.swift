@@ -399,7 +399,7 @@ extension ASATools: SKPaymentTransactionObserver {
             return
         }
 
-        guard let apiToken = self.apiToken else {
+        guard let apiToken = self.apiToken, !self.isApplicationTokenInvalid(apiToken) else {
             return
         }
 
@@ -466,6 +466,10 @@ extension ASATools: SKPaymentTransactionObserver {
                 case .rejected:
                     // The server answered with status != "ok": a definitive decision about this payload.
                     self.noteRejectedPurchase(purchase.transactionId, definitive: true)
+
+                case .applicationTokenInvalid:
+                    // Says nothing about this event: keep it queued and stop sending requests for this token.
+                    self.markApplicationTokenInvalid(apiToken)
                 }
 
                 self.syncPurchasedEvents()
@@ -478,6 +482,7 @@ extension ASATools: SKPaymentTransactionObserver {
         case transportFailure
         case serverError
         case rejected
+        case applicationTokenInvalid
     }
 
     private func purchaseUploadOutcome(data: Data?, response: URLResponse?, error: Error?) -> PurchaseUploadOutcome {
@@ -492,6 +497,10 @@ extension ASATools: SKPaymentTransactionObserver {
         guard let responseJSON = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: AnyObject],
               let status = responseJSON["status"] as? String else {
             return .serverError
+        }
+
+        if status == ASATools.applicationTokenInvalidStatus {
+            return .applicationTokenInvalid
         }
 
         return status == "ok" ? .succeeded : .rejected

@@ -21,7 +21,9 @@ public class ASATools: NSObject {
     internal static let newUserIdDefaultsKey = "asa_attribution_new_user_id"
     internal static let purchaseEvents = "asa_attribution_purchase_events"
     internal static let retentionRate = "asa_attribution_retention_rate"
-    
+    private static let invalidApplicationTokenDefaultsKey = "asa_attribution_invalid_application_token"
+    internal static let applicationTokenInvalidStatus = "application_token_invalid"
+
     // 3 attempts with 5 seconds delay as in documentation for AAAttribution.attributionToken()
     private var appleAttributionRequestsAttempts: Int = 3
     private let appleAttributionRequestDelay: TimeInterval = 5.0
@@ -160,7 +162,14 @@ public class ASATools: NSObject {
 
             self.libInitialized = true
             self.apiToken = apiToken
-            
+
+            if self.isApplicationTokenInvalid(apiToken) {
+                DispatchQueue.main.async {
+                    completion?(nil, ASAToolsErrorCodes.errorResponseFromASATools.error(message: "ASATools error response: application token is invalid"))
+                }
+                return
+            }
+
             if self.syncNewUserIdIfNeeded(completion: { _ in
                 self.attribute(apiToken: apiToken, completion: completion)
             }) {
@@ -198,6 +207,15 @@ public class ASATools: NSObject {
                 }
             }
         }
+    }
+
+    // Stored per token, so an app update that ships a corrected token starts working again.
+    internal func isApplicationTokenInvalid(_ token: String) -> Bool {
+        return UserDefaults.standard.string(forKey: ASATools.invalidApplicationTokenDefaultsKey) == token
+    }
+
+    internal func markApplicationTokenInvalid(_ token: String) {
+        UserDefaults.standard.set(token, forKey: ASATools.invalidApplicationTokenDefaultsKey)
     }
 
     @available(iOS 14.3, macOS 11.1, *)
@@ -302,6 +320,10 @@ public class ASATools: NSObject {
 
                 guard let responseStatus = responseJSON["status"] as? String,
                         responseStatus == "ok" else {
+                    if (responseJSON["status"] as? String) == ASATools.applicationTokenInvalidStatus {
+                        self.markApplicationTokenInvalid(apiToken)
+                    }
+
                     if (responseJSON["status"] as? String) == "apple_attribution_error" {
                         completion(nil, ASAToolsErrorCodes.errorResponseFromAppleAttribution.error(message: (responseJSON["error_message"] as? String ?? "")))
                     } else {

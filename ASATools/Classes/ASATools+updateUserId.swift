@@ -13,6 +13,7 @@ extension ASATools {
         guard let newUserId = UserDefaults.standard.string(forKey: ASATools.newUserIdDefaultsKey),
               newUserId != oldUserId,
               let apiToken = self.apiToken,
+              !self.isApplicationTokenInvalid(apiToken),
               !self.isSyncingUserId,
               !self.isSyncingPurchases,
               !(self.libInitialized && !self.attributionCompleted),
@@ -26,7 +27,8 @@ extension ASATools {
         let parameters = [
             "old_user_id": oldUserId,
             "new_user_id": newUserId,
-            "application_token": apiToken
+            "application_token": apiToken,
+            "lib_version": ASATools.libVersion
         ]
 
         var request = URLRequest(url: URL(string: "https://asa.tools/api/attribution/update_user_id")!)
@@ -36,10 +38,20 @@ extension ASATools {
         URLSession.shared.dataTask(with: request) { data, response, error in
             self.queue.async {
                 self.isSyncingUserId = false
-                guard let data = data,
-                      let responseJSON = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: AnyObject],
-                      let status = responseJSON["status"] as? String,
-                      status == "ok" else {
+
+                var status: String? = nil
+                if let data = data,
+                   let responseJSON = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: AnyObject] {
+                    status = responseJSON["status"] as? String
+                }
+
+                if status == ASATools.applicationTokenInvalidStatus {
+                    self.markApplicationTokenInvalid(apiToken)
+                    completion?(false)
+                    return
+                }
+
+                guard status == "ok" else {
                         // Callers retry from their completion, so the backoff has to be set before calling it.
                         self.userIdSyncAttempts += 1
                         let delay = min(pow(2.0, Double(self.userIdSyncAttempts)), 300.0)
