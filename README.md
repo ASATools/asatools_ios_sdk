@@ -2,7 +2,15 @@
 
 This library is part of the service [ASATools](https://asa.tools) - Apple Search Ads keywords analytics
 
-[![Version](https://img.shields.io/cocoapods/v/ASATools.svg?style=flat)](https://cocoapods.org/pods/ASATools) [![License](https://img.shields.io/cocoapods/l/ASATools.svg?style=flat)](https://cocoapods.org/pods/ASATools)
+[![SwiftPM compatible](https://img.shields.io/badge/SwiftPM-compatible-brightgreen.svg?style=flat)](https://swift.org/package-manager/) [![License](https://img.shields.io/github/license/ASATools/asatools_ios_sdk.svg?style=flat)](LICENSE)
+
+## Installation
+
+Add the package via Swift Package Manager:
+
+```
+https://github.com/ASATools/asatools_ios_sdk
+```
 
 ## Integration
 

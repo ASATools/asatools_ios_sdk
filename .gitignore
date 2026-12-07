@@ -1,16 +1,8 @@
 
-# Created by https://www.toptal.com/developers/gitignore/api/swift,objective-c,cocoapods
-# Edit at https://www.toptal.com/developers/gitignore?templates=swift,objective-c,cocoapods
-
-### CocoaPods ###
-## CocoaPods GitIgnore Template
+# Created by https://www.toptal.com/developers/gitignore/api/swift,objective-c
+# Edit at https://www.toptal.com/developers/gitignore?templates=swift,objective-c
 
 */**/.DS_Store
-
-# CocoaPods - Only use to conserve bandwidth / Save time on Pushing
-#           - Also handy if you have a large number of dependant pods
-#           - AS PER https://guides.cocoapods.org/using/using-cocoapods.html NEVER IGNORE THE LOCK FILE
-Pods/
 
 ### Objective-C ###
 # Xcode
@@ -44,14 +36,6 @@ DerivedData/
 *.ipa
 *.dSYM.zip
 *.dSYM
-
-# CocoaPods
-# We recommend against adding the Pods directory to your .gitignore. However
-# you should judge for yourself, the pros and cons are mentioned at:
-# https://guides.cocoapods.org/using/using-cocoapods.html#should-i-check-the-pods-directory-into-source-control
-# Pods/
-# Add this line if you want to avoid checking in source code from the Xcode workspace
-# *.xcworkspace
 
 # Carthage
 # Add this line if you want to avoid checking in source code from Carthage dependencies.
@@ -103,14 +87,6 @@ playground.xcworkspace
 
 .build/
 
-# CocoaPods
-# We recommend against adding the Pods directory to your .gitignore. However
-# you should judge for yourself, the pros and cons are mentioned at:
-# https://guides.cocoapods.org/using/using-cocoapods.html#should-i-check-the-pods-directory-into-source-control
-# Pods/
-# Add this line if you want to avoid checking in source code from the Xcode workspace
-# *.xcworkspace
-
 # Carthage
 # Add this line if you want to avoid checking in source code from Carthage dependencies.
 # Carthage/Checkouts
@@ -132,4 +108,4 @@ Dependencies/
 # https://github.com/johnno1962/injectionforxcode
 
 
-# End of https://www.toptal.com/developers/gitignore/api/swift,objective-c,cocoapods
+# End of https://www.toptal.com/developers/gitignore/api/swift,objective-c
