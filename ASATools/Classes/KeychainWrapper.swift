@@ -36,18 +36,21 @@ internal class KeychainWrapper {
     }
 
     private static func storeValue(_ value: Data, forKey: String, syncInKeychain: Bool) {
-        var query = self.queryFor(key: forKey, syncInKeychain: syncInKeychain)
+        // The value must not be part of the search query: the existing item holds a different value.
+        let query = self.queryFor(key: forKey, syncInKeychain: syncInKeychain)
+        // Readable after the first unlock, so background launches (push, location, fetch) can read it.
+        let attributes: [String: AnyObject] = [
+            kSecValueData as String: value as AnyObject,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+        ]
 
-        query[kSecValueData as String] = value as AnyObject
-
-        var status = SecItemCopyMatching(query as CFDictionary, nil)
-        if status == errSecSuccess {
-            status = SecItemUpdate(query as CFDictionary, [kSecValueData: value] as CFDictionary)
-        } else if status == errSecItemNotFound {
-            status = SecItemAdd(query as CFDictionary, nil)
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            let addQuery = query.merging(attributes) { _, new in new }
+            _ = SecItemAdd(addQuery as CFDictionary, nil)
         }
-
-        assert(status == errSecSuccess)
+        // Other failures (locked device, missing keychain entitlement) are ignored on purpose:
+        // these flags are best-effort and must never crash the host app.
     }
 
     private static func valueForKey(_ key: String, syncInKeychain: Bool = false) -> Data? {

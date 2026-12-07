@@ -24,7 +24,7 @@ extension ASATools.AttributionResult {
             case "Download": return .download
             case "Redownload": return .redownload
             default:
-                assert(false)
+                // Unknown values from the server are reported as an error, not a crash.
                 return nil
             }
         }
@@ -46,7 +46,7 @@ extension ASATools.AttributionResult {
             case "click": return .click
             case "view": return .view
             default:
-                assert(false)
+                // Unknown values from the server are reported as an error, not a crash.
                 return nil
             }
         }

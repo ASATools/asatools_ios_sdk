@@ -187,10 +187,38 @@ extension ASATools: SKPaymentTransactionObserver {
 
     public func paymentQueue(_ queue: SKPaymentQueue,
                              updatedTransactions transactions: [SKPaymentTransaction]) {
-        let purchasedTransactions = transactions.filter { transaction in
-            return transaction.transactionState == .purchased
+        struct TransactionSnapshot {
+            let transactionId: String
+            let productIdentifier: String
+            let transactionDate: Date
+            let isInitialTransaction: Bool
         }
-        guard !purchasedTransactions.isEmpty else { return }
+
+        // SKPaymentTransaction is not thread-safe: StoreKit (or another observer finishing the
+        // transaction) can mutate or release `original` after this callback returns. Read everything
+        // here, on the callback's thread, and hand only plain values to `self.queue`.
+        let snapshots: [TransactionSnapshot] = transactions.compactMap { transaction in
+            guard transaction.transactionState == .purchased else { return nil }
+
+            let original = transaction.original
+            guard let transactionId = original?.transactionIdentifier ?? transaction.transactionIdentifier,
+                  !transactionId.isEmpty else {
+                return nil
+            }
+
+            let originalProductIdentifier = original?.payment.productIdentifier ?? ""
+            let productIdentifier = originalProductIdentifier.isEmpty
+                ? transaction.payment.productIdentifier
+                : originalProductIdentifier
+
+            return TransactionSnapshot(
+                transactionId: transactionId,
+                productIdentifier: productIdentifier,
+                transactionDate: original?.transactionDate ?? transaction.transactionDate ?? Date(),
+                isInitialTransaction: original == nil
+                    || original?.transactionIdentifier == transaction.transactionIdentifier)
+        }
+        guard !snapshots.isEmpty else { return }
 
         let countryCode: String? = {
             if #available(iOS 13, macOS 10.15, *) {
@@ -202,26 +230,13 @@ extension ASATools: SKPaymentTransactionObserver {
 
         self.queue.async {
             var storedAny = false
-            for transaction in purchasedTransactions {
-                guard let transactionId = transaction.original?.transactionIdentifier ?? transaction.transactionIdentifier,
-                      !transactionId.isEmpty else {
-                    continue
-                }
-
-                let originalProductIdentifier = transaction.original?.payment.productIdentifier ?? ""
-                let productIdentifier = originalProductIdentifier.isEmpty
-                    ? transaction.payment.productIdentifier
-                    : originalProductIdentifier
-                let transactionDate = transaction.original?.transactionDate ?? transaction.transactionDate ?? Date()
-                let isInitialTransaction = transaction.original == nil
-                    || transaction.original?.transactionIdentifier == transaction.transactionIdentifier
-
-                if self.upsertPurchasedTransaction(transactionId: transactionId,
-                                                   productIdentifier: productIdentifier,
-                                                   transactionDate: transactionDate,
+            for snapshot in snapshots {
+                if self.upsertPurchasedTransaction(transactionId: snapshot.transactionId,
+                                                   productIdentifier: snapshot.productIdentifier,
+                                                   transactionDate: snapshot.transactionDate,
                                                    countryCode: countryCode,
                                                    storeKit2JSON: nil,
-                                                   preferIncomingPayload: isInitialTransaction) {
+                                                   preferIncomingPayload: snapshot.isInitialTransaction) {
                     storedAny = true
                 }
             }
@@ -337,7 +352,9 @@ extension ASATools: SKPaymentTransactionObserver {
 
     private func transactionIdsWaitingForReceipt() -> [String] {
         return self.purchasedEvents.compactMap { event in
-            guard !event.synced, event.storeKit2JSON == nil else { return nil }
+            guard !event.synced,
+                  event.storeKit2JSON == nil,
+                  event.rejectionCount < self.maxPurchaseRejections else { return nil }
             let attempts = self.receiptLoadAttempts[event.transactionId] ?? 0
             if attempts >= self.maxReceiptLoadAttempts {
                 return nil
@@ -355,9 +372,13 @@ extension ASATools: SKPaymentTransactionObserver {
         var changed = false
         for index in self.purchasedEvents.indices {
             let existing = self.purchasedEvents[index]
-            guard !existing.synced, existing.storeKit2JSON == nil else { continue }
+            guard !existing.synced,
+                  existing.storeKit2JSON == nil,
+                  existing.rejectionCount < self.maxPurchaseRejections else { continue }
             guard existing.storeKit1Receipt != receipt else { continue }
 
+            // The receipt file changes with every renewal, so a new receipt must not reset the
+            // rejection count, or maxPurchaseRejections would never be reached.
             self.purchasedEvents[index] = self.makePurchaseEvent(transactionId: existing.transactionId,
                                                                  productId: existing.productId,
                                                                  purchaseDate: existing.purchaseDate,
@@ -365,7 +386,7 @@ extension ASATools: SKPaymentTransactionObserver {
                                                                  receipt: receipt,
                                                                  storeKit2JSON: nil,
                                                                  synced: false,
-                                                                 rejectionCount: 0)
+                                                                 rejectionCount: existing.rejectionCount)
             self.clearPurchaseRetry(existing.transactionId)
             changed = true
         }
@@ -395,7 +416,10 @@ extension ASATools: SKPaymentTransactionObserver {
     }
 
     func syncPurchasedEvents() {
-        if self.isSyncingPurchases {
+        // While a user ID change is in flight, a purchase sent now would carry the old ID and could
+        // reach the server after the merge. Every caller of syncNewUserIdIfNeeded resumes the
+        // purchase sync from its completion.
+        if self.isSyncingPurchases || self.isSyncingUserId {
             return
         }
 
@@ -417,7 +441,7 @@ extension ASATools: SKPaymentTransactionObserver {
         }
 
         var parameters = purchase.dictionaryRepresentation()
-        parameters["user_id"] = self.userID
+        parameters["user_id"] = self.userIdForRequest()
         parameters["app_version"] = self.appVersion()
         parameters["os_version"] = self.osVersion()
         parameters["lib_version"] = ASATools.libVersion
@@ -447,7 +471,8 @@ extension ASATools: SKPaymentTransactionObserver {
 
                     if let index = self.purchasedEvents.firstIndex(where: { $0.transactionId == purchase.transactionId }),
                        !self.purchaseContent(self.purchasedEvents[index], differsFrom: purchase) {
-                        self.purchasedEvents[index].synced = true
+                        // Synced events are kept only to de-duplicate, so the receipt / JSON are not needed.
+                        self.purchasedEvents[index] = self.purchasedEvents[index].syncedWithoutPayload()
                         self.clearPurchaseRetry(purchase.transactionId)
                         self.savePurchaseEvents()
                     }
@@ -459,12 +484,12 @@ extension ASATools: SKPaymentTransactionObserver {
                     self.noteTransportFailure()
 
                 case .serverError:
-                    // 5xx / unparseable body: the server is unhealthy for this request. Back off this
+                    // 5xx / 408 / 429 / unparseable body: the server is unhealthy for this request. Back off this
                     // event only (so others can proceed) but do not count it against the event.
                     self.noteRejectedPurchase(purchase.transactionId, definitive: false)
 
                 case .rejected:
-                    // The server answered with status != "ok": a definitive decision about this payload.
+                    // The server answered with status != "ok" (or a permanent 4xx): a definitive decision about this payload.
                     self.noteRejectedPurchase(purchase.transactionId, definitive: true)
 
                 case .applicationTokenInvalid:
@@ -496,6 +521,14 @@ extension ASATools: SKPaymentTransactionObserver {
 
         guard let responseJSON = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: AnyObject],
               let status = responseJSON["status"] as? String else {
+            // A 4xx without our JSON (e.g. 413 Payload Too Large) will not succeed on retry, so it counts
+            // against the event. 408 / 429 are transient.
+            if let statusCode = (response as? HTTPURLResponse)?.statusCode,
+               (400..<500).contains(statusCode),
+               statusCode != 408,
+               statusCode != 429 {
+                return .rejected
+            }
             return .serverError
         }
 

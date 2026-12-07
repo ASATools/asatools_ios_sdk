@@ -13,12 +13,13 @@ import UIKit
 
 public class ASATools: NSObject {
     @objc public static let instance = ASATools()
-    internal static let libVersion = "1.5.3"
+    internal static let libVersion = "1.6.0"
     
     private static let attributionCompletedDefaultsKey = "asa_attribution_completed"
     private static let installDateDefaultsKey = "asa_attribution_install_date"
     internal static let userIdDefaultsKey = "asa_attribution_user_id"
     internal static let newUserIdDefaultsKey = "asa_attribution_new_user_id"
+    internal static let userIdKnownToServerDefaultsKey = "asa_attribution_user_id_known_to_server"
     internal static let purchaseEvents = "asa_attribution_purchase_events"
     internal static let retentionRate = "asa_attribution_retention_rate"
     private static let invalidApplicationTokenDefaultsKey = "asa_attribution_invalid_application_token"
@@ -32,6 +33,8 @@ public class ASATools: NSObject {
     internal var libInitialized = false
 
     internal let queue = DispatchQueue(label: "asatools", qos: .utility)
+    /// Guards the user ID keys in UserDefaults: the public `userID` is used from any thread.
+    internal let userIdLock = NSLock()
     internal var isSyncingPurchases: Bool = false
     internal var isSyncingUserId: Bool = false
     internal var userIdSyncAttempts = 0
@@ -55,47 +58,97 @@ public class ASATools: NSObject {
     internal let maxReceiptLoadAttempts = 5
     internal let maxPurchaseRejections = 10
     internal lazy var purchasedEvents: [ASAToolsPurchaseEvent] = {
-        return getPurchaseEvents() ?? []
+        let stored = getPurchaseEvents() ?? []
+        // Earlier versions kept the full receipt in every synced event; drop it once.
+        let compacted = stored.map { $0.synced ? $0.syncedWithoutPayload() : $0 }
+        if compacted != stored, let data = try? JSONEncoder().encode(compacted) {
+            UserDefaults.standard.set(data, forKey: ASATools.purchaseEvents)
+        }
+        return compacted
     }()
     
-    public override init() {
+    // Private: every instance would add its own StoreKit observers and overwrite the others' stored events.
+    private override init() {
         super.init()
-        
+
         let purchasesMigratedKey = "asaattribution_purchases_migrated_1.4.0"
         if UserDefaults.standard.bool(forKey: purchasesMigratedKey) == false {
             UserDefaults.standard.removeObject(forKey: ASATools.purchaseEvents)
             UserDefaults.standard.set(true, forKey: purchasesMigratedKey)
         }
 
+        // Upgrades from versions that did not track this: if a user ID already exists, an earlier
+        // version may have sent it, so assume the server knows it.
+        if UserDefaults.standard.object(forKey: ASATools.userIdKnownToServerDefaultsKey) == nil {
+            let userIdExists = UserDefaults.standard.string(forKey: ASATools.userIdDefaultsKey) != nil
+            UserDefaults.standard.set(userIdExists, forKey: ASATools.userIdKnownToServerDefaultsKey)
+        }
+
         self.subscribeToPaymentQueue()
     }
 
+    /// The user ID as the host app last set it. While a change is still being synced to the server,
+    /// this returns the new value; requests keep using the ID the server knows until the sync succeeds.
     @objc public var userID: String {
         get {
-            if let result = UserDefaults.standard.string(forKey: ASATools.userIdDefaultsKey) {
-                return result
-            }
-            
-            let result = UUID().uuidString
-            UserDefaults.standard.set(result, forKey: ASATools.userIdDefaultsKey)
-            return result
+            self.userIdLock.lock()
+            defer { self.userIdLock.unlock() }
+            return UserDefaults.standard.string(forKey: ASATools.newUserIdDefaultsKey) ?? self.lockedStoredUserID()
         }
         set {
-            if newValue == self.userID {
+            self.userIdLock.lock()
+            let defaults = UserDefaults.standard
+            let effectiveUserId = defaults.string(forKey: ASATools.newUserIdDefaultsKey) ?? self.lockedStoredUserID()
+            if newValue == effectiveUserId {
+                self.userIdLock.unlock()
                 return
             }
 
-            if !self.libInitialized {
-                UserDefaults.standard.set(newValue, forKey: ASATools.userIdDefaultsKey)
-            } else {
-                UserDefaults.standard.set(newValue, forKey: ASATools.newUserIdDefaultsKey)
-                self.queue.async {
-                    _ = self.syncNewUserIdIfNeeded(completion: { _ in
-                        self.scheduleSyncPurchasedEvents()
-                    })
-                }
+            if !defaults.bool(forKey: ASATools.userIdKnownToServerDefaultsKey) {
+                // No request has carried the current ID yet, so it can be replaced without telling the server.
+                defaults.set(newValue, forKey: ASATools.userIdDefaultsKey)
+                defaults.removeObject(forKey: ASATools.newUserIdDefaultsKey)
+                self.userIdLock.unlock()
+                return
+            }
+
+            // Kept even when it equals the stored ID: a sync to another ID may be in flight and
+            // this value has to win once it finishes. syncNewUserIdIfNeeded drops it if it is a no-op.
+            defaults.set(newValue, forKey: ASATools.newUserIdDefaultsKey)
+            self.userIdLock.unlock()
+
+            self.queue.async {
+                _ = self.syncNewUserIdIfNeeded(completion: { _ in
+                    self.scheduleSyncPurchasedEvents()
+                })
             }
         }
+    }
+
+    /// The user ID the server knows about. Must be called with `userIdLock` held.
+    internal func lockedStoredUserID() -> String {
+        if let result = UserDefaults.standard.string(forKey: ASATools.userIdDefaultsKey) {
+            return result
+        }
+
+        let result = UUID().uuidString
+        UserDefaults.standard.set(result, forKey: ASATools.userIdDefaultsKey)
+        return result
+    }
+
+    internal var storedUserID: String {
+        self.userIdLock.lock()
+        defer { self.userIdLock.unlock() }
+        return self.lockedStoredUserID()
+    }
+
+    /// The user ID to put in a request to the server. From this point on the ID is considered known to
+    /// the server, so later changes go through update_user_id instead of silently replacing it.
+    internal func userIdForRequest() -> String {
+        self.userIdLock.lock()
+        defer { self.userIdLock.unlock() }
+        UserDefaults.standard.set(true, forKey: ASATools.userIdKnownToServerDefaultsKey)
+        return self.lockedStoredUserID()
     }
 
     @objc private var firstInstallOnDevice: Bool {
@@ -118,7 +171,8 @@ public class ASATools: NSObject {
 
     @objc private var initialUserID: String? {
         set {
-            KeychainWrapper.storeString(self.userID, forKey: "initial_user_id")
+            guard let newValue = newValue else { return }
+            KeychainWrapper.storeString(newValue, forKey: "initial_user_id")
         }
         get {
             return KeychainWrapper.stringValueFor(key: "initial_user_id")
@@ -295,9 +349,10 @@ public class ASATools: NSObject {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
+        let userId = self.userIdForRequest()
         var bodyJSON: [String: AnyHashable] = ["application_token": apiToken,
                                                "attribution_token": attributionToken,
-                                               "user_id": self.userID,
+                                               "user_id": userId,
                                                "lib_version": ASATools.libVersion,
                                                "os_version": self.osVersion(),
                                                "first_install_on_device": self.firstInstallOnDevice,
@@ -344,7 +399,7 @@ public class ASATools: NSObject {
                     self.firstInstallOnDevice = false
                     self.firstInstallOnAccount = false
                     if self.initialUserID == nil {
-                        self.initialUserID = self.userID
+                        self.initialUserID = userId
                     }
                     completion(AttributionResponse(status: .organic, result: nil), nil)
                     return
@@ -394,7 +449,7 @@ public class ASATools: NSObject {
                 self.firstInstallOnDevice = false
                 self.firstInstallOnAccount = false
                 if self.initialUserID == nil {
-                    self.initialUserID = self.userID
+                    self.initialUserID = userId
                 }
                 completion(AttributionResponse(status: .attributed, result: attributionResult), nil)
             }

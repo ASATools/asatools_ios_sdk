@@ -50,6 +50,19 @@ struct ASAToolsPurchaseEvent: Equatable, Codable {
         self.rejectionCount = try container.decodeIfPresent(Int.self, forKey: .rejectionCount) ?? 0
     }
     
+    /// The event marked as synced, without the receipt / StoreKit 2 JSON. Synced events are kept forever
+    /// for de-duplication, and the receipt alone can be hundreds of KB.
+    func syncedWithoutPayload() -> ASAToolsPurchaseEvent {
+        return ASAToolsPurchaseEvent(purchaseDate: self.purchaseDate,
+                                     transactionId: self.transactionId,
+                                     productId: self.productId,
+                                     storeKit1Receipt: nil,
+                                     storeKit2JSON: nil,
+                                     countryCode: self.countryCode,
+                                     synced: true,
+                                     rejectionCount: self.rejectionCount)
+    }
+
     func dictionaryRepresentation() -> [String: AnyHashable] {
         var result: Dictionary<String, AnyHashable> = [
             "transaction_date": self.purchaseDate.timeIntervalSince1970,

@@ -9,9 +9,17 @@ import Foundation
 
 extension ASATools {
     func syncNewUserIdIfNeeded(completion: ((Bool) -> ())?) -> Bool {
-        let oldUserId = self.userID
-        guard let newUserId = UserDefaults.standard.string(forKey: ASATools.newUserIdDefaultsKey),
-              newUserId != oldUserId,
+        self.userIdLock.lock()
+        let oldUserId = self.lockedStoredUserID()
+        var pendingUserId = UserDefaults.standard.string(forKey: ASATools.newUserIdDefaultsKey)
+        if pendingUserId == oldUserId {
+            // The ID was changed and then set back before the change reached the server.
+            UserDefaults.standard.removeObject(forKey: ASATools.newUserIdDefaultsKey)
+            pendingUserId = nil
+        }
+        self.userIdLock.unlock()
+
+        guard let newUserId = pendingUserId,
               let apiToken = self.apiToken,
               !self.isApplicationTokenInvalid(apiToken),
               !self.isSyncingUserId,
@@ -62,8 +70,14 @@ extension ASATools {
 
                 self.userIdSyncAttempts = 0
                 self.userIdSyncNotBefore = nil
+                self.userIdLock.lock()
                 UserDefaults.standard.set(newUserId, forKey: ASATools.userIdDefaultsKey)
-                UserDefaults.standard.removeObject(forKey: ASATools.newUserIdDefaultsKey)
+                // The host may have set yet another ID while this request was in flight: keep it
+                // pending, the completion's sync sends it next.
+                if UserDefaults.standard.string(forKey: ASATools.newUserIdDefaultsKey) == newUserId {
+                    UserDefaults.standard.removeObject(forKey: ASATools.newUserIdDefaultsKey)
+                }
+                self.userIdLock.unlock()
                 completion?(true)
             }
         }.resume()
