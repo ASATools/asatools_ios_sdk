@@ -8,6 +8,10 @@
 import Foundation
 
 extension ASATools {
+    /// After this many explicit server rejections of the same new ID, stop retrying it. The ID stays
+    /// pending (the public `userID` still returns it); requests keep using the ID the server knows.
+    internal static let maxUserIdSyncRejections = 10
+
     func syncNewUserIdIfNeeded(completion: ((Bool) -> ())?) -> Bool {
         self.userIdLock.lock()
         let oldUserId = self.lockedStoredUserID()
@@ -24,7 +28,9 @@ extension ASATools {
               !self.isApplicationTokenInvalid(apiToken),
               !self.isSyncingUserId,
               !self.isSyncingPurchases,
-              !(self.libInitialized && !self.attributionCompleted),
+              // The attribution request registers the current ID with the server; wait for it.
+              !self.isAttributing,
+              !self.userIdSyncGaveUp(on: newUserId),
               (self.userIdSyncNotBefore ?? .distantPast) <= Date()
         else {
             return false
@@ -48,7 +54,8 @@ extension ASATools {
                 self.isSyncingUserId = false
 
                 var status: String? = nil
-                if let data = data,
+                if error == nil,
+                   let data = data,
                    let responseJSON = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: AnyObject] {
                     status = responseJSON["status"] as? String
                 }
@@ -60,16 +67,25 @@ extension ASATools {
                 }
 
                 guard status == "ok" else {
-                        // Callers retry from their completion, so the backoff has to be set before calling it.
-                        self.userIdSyncAttempts += 1
-                        let delay = min(pow(2.0, Double(self.userIdSyncAttempts)), 300.0)
-                        self.userIdSyncNotBefore = Date().addingTimeInterval(delay)
-                        completion?(false)
-                        return
-                      }
+                    // An explicit answer from the server (or a permanent 4xx) will not change on retry.
+                    let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    let definitive = status != nil
+                        || ((400..<500).contains(statusCode) && statusCode != 408 && statusCode != 429)
+                    if definitive {
+                        self.noteUserIdSyncRejection(newUserId)
+                    }
+
+                    // Callers retry from their completion, so the backoff has to be set before calling it.
+                    self.userIdSyncAttempts += 1
+                    let delay = min(pow(2.0, Double(self.userIdSyncAttempts)), 300.0)
+                    self.userIdSyncNotBefore = Date().addingTimeInterval(delay)
+                    completion?(false)
+                    return
+                }
 
                 self.userIdSyncAttempts = 0
                 self.userIdSyncNotBefore = nil
+                self.resetUserIdSyncRejections()
                 self.userIdLock.lock()
                 UserDefaults.standard.set(newUserId, forKey: ASATools.userIdDefaultsKey)
                 // The host may have set yet another ID while this request was in flight: keep it
@@ -82,5 +98,27 @@ extension ASATools {
             }
         }.resume()
         return true
+    }
+
+    private func userIdSyncGaveUp(on newUserId: String) -> Bool {
+        let defaults = UserDefaults.standard
+        return defaults.string(forKey: ASATools.userIdSyncRejectedIdDefaultsKey) == newUserId
+            && defaults.integer(forKey: ASATools.userIdSyncRejectionsDefaultsKey) >= ASATools.maxUserIdSyncRejections
+    }
+
+    /// Rejections are counted per new ID: setting a different ID starts over.
+    private func noteUserIdSyncRejection(_ newUserId: String) {
+        let defaults = UserDefaults.standard
+        var count = 1
+        if defaults.string(forKey: ASATools.userIdSyncRejectedIdDefaultsKey) == newUserId {
+            count = defaults.integer(forKey: ASATools.userIdSyncRejectionsDefaultsKey) + 1
+        }
+        defaults.set(newUserId, forKey: ASATools.userIdSyncRejectedIdDefaultsKey)
+        defaults.set(count, forKey: ASATools.userIdSyncRejectionsDefaultsKey)
+    }
+
+    internal func resetUserIdSyncRejections() {
+        UserDefaults.standard.removeObject(forKey: ASATools.userIdSyncRejectedIdDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: ASATools.userIdSyncRejectionsDefaultsKey)
     }
 }

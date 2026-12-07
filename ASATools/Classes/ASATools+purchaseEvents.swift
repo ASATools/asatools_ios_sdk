@@ -108,10 +108,8 @@ extension ASATools: SKPaymentTransactionObserver {
             self.storeKit2BackfillRunning = true
             self.lastStoreKit2BackfillDate = now
 
-            let installDate = Date(timeIntervalSince1970: self.installDate)
-
             self.storeKit2BackfillTask = Task.detached {
-                await self.backfillStoreKit2Transactions(installDate: installDate)
+                await self.backfillStoreKit2Transactions()
                 self.finishStoreKit2Backfill()
             }
         }
@@ -124,21 +122,18 @@ extension ASATools: SKPaymentTransactionObserver {
     }
 
     @available(iOS 15, macOS 12, *)
-    private func backfillStoreKit2Transactions(installDate: Date) async {
+    private func backfillStoreKit2Transactions() async {
         for await verificationResult in Transaction.unfinished {
             self.handleStoreKit2Result(verificationResult: verificationResult)
         }
 
         // Only the original transaction of each subscription is reported; renewals share its
         // originalID and are matched server-side from App Store Server Notifications.
-        // Purchases made before this SDK was first launched predate attribution and are skipped
-        // (with a grace period for clock skew / late SDK initialization in the first session).
-        let earliestPurchaseDate = installDate.addingTimeInterval(-self.storeKit2BackfillInstallDateGrace)
+        // Purchases that predate the SDK are skipped in handleVerifiedStoreKit2Transaction.
         for await verificationResult in Transaction.all {
             guard case .verified(let transaction) = verificationResult else { continue }
             guard transaction.productType == .autoRenewable,
-                  transaction.id == transaction.originalID,
-                  transaction.originalPurchaseDate >= earliestPurchaseDate else {
+                  transaction.id == transaction.originalID else {
                 continue
             }
             self.handleStoreKit2Result(verificationResult: verificationResult)
@@ -161,10 +156,25 @@ extension ASATools: SKPaymentTransactionObserver {
             return
         }
 
+        // Refunded or revoked: not a purchase to report.
+        if verifiedTransaction.revocationDate != nil {
+            return
+        }
+
         if #available(iOS 16, macOS 13, *) {
             if verifiedTransaction.environment != .production {
                 return
             }
+        } else if self.isSandboxReceipt() {
+            return
+        }
+
+        // Purchases made before this SDK was first launched predate attribution, including renewals
+        // of such subscriptions (grace period for clock skew / late SDK initialization).
+        let earliestPurchaseDate = Date(timeIntervalSince1970: self.installDate)
+            .addingTimeInterval(-self.storeKit2BackfillInstallDateGrace)
+        if verifiedTransaction.originalPurchaseDate < earliestPurchaseDate {
+            return
         }
 
         let transactionId = String(verifiedTransaction.originalID)
@@ -187,31 +197,26 @@ extension ASATools: SKPaymentTransactionObserver {
 
     public func paymentQueue(_ queue: SKPaymentQueue,
                              updatedTransactions transactions: [SKPaymentTransaction]) {
-        struct TransactionSnapshot {
-            let transactionId: String
-            let productIdentifier: String
-            let transactionDate: Date
-            let isInitialTransaction: Bool
-        }
-
         // SKPaymentTransaction is not thread-safe: StoreKit (or another observer finishing the
         // transaction) can mutate or release `original` after this callback returns. Read everything
         // here, on the callback's thread, and hand only plain values to `self.queue`.
-        let snapshots: [TransactionSnapshot] = transactions.compactMap { transaction in
+        let snapshots: [StoreKit1TransactionSnapshot] = transactions.compactMap { transaction in
             guard transaction.transactionState == .purchased else { return nil }
 
             let original = transaction.original
-            guard let transactionId = original?.transactionIdentifier ?? transaction.transactionIdentifier,
-                  !transactionId.isEmpty else {
+            guard let ownTransactionId = transaction.transactionIdentifier, !ownTransactionId.isEmpty else {
                 return nil
             }
+            let originalTransactionId = original?.transactionIdentifier ?? ""
+            let transactionId = originalTransactionId.isEmpty ? ownTransactionId : originalTransactionId
 
             let originalProductIdentifier = original?.payment.productIdentifier ?? ""
             let productIdentifier = originalProductIdentifier.isEmpty
                 ? transaction.payment.productIdentifier
                 : originalProductIdentifier
 
-            return TransactionSnapshot(
+            return StoreKit1TransactionSnapshot(
+                ownTransactionId: ownTransactionId,
                 transactionId: transactionId,
                 productIdentifier: productIdentifier,
                 transactionDate: original?.transactionDate ?? transaction.transactionDate ?? Date(),
@@ -227,6 +232,52 @@ extension ASATools: SKPaymentTransactionObserver {
                 return nil
             }
         }()
+
+        if #available(iOS 15, macOS 12, *) {
+            // SKPaymentTransaction.original is only defined for restored transactions, so a renewal's
+            // original transaction ID is unknown here. StoreKit 2 knows it: report through it.
+            Task.detached {
+                var unresolved: [StoreKit1TransactionSnapshot] = []
+                for snapshot in snapshots {
+                    if let result = await self.storeKit2Result(transactionId: snapshot.ownTransactionId,
+                                                               productId: snapshot.productIdentifier) {
+                        self.handleStoreKit2Result(verificationResult: result)
+                    } else {
+                        unresolved.append(snapshot)
+                    }
+                }
+                self.recordStoreKit1Snapshots(unresolved, countryCode: countryCode)
+            }
+            return
+        }
+
+        self.recordStoreKit1Snapshots(snapshots, countryCode: countryCode)
+    }
+
+    /// Finds the StoreKit 2 transaction with the given ID, verified or not.
+    @available(iOS 15, macOS 12, *)
+    private func storeKit2Result(transactionId: String, productId: String) async -> VerificationResult<Transaction>? {
+        guard let id = UInt64(transactionId) else { return nil }
+
+        if let latest = await Transaction.latest(for: productId), latest.unsafePayloadValue.id == id {
+            return latest
+        }
+        for await result in Transaction.unfinished where result.unsafePayloadValue.id == id {
+            return result
+        }
+        for await result in Transaction.all where result.unsafePayloadValue.id == id {
+            return result
+        }
+        return nil
+    }
+
+    /// Records StoreKit 1 transactions that StoreKit 2 could not resolve (or on systems without it).
+    /// The transaction ID is the renewal's own ID when `original` is not set: the server matches it
+    /// through the receipt.
+    private func recordStoreKit1Snapshots(_ snapshots: [StoreKit1TransactionSnapshot], countryCode: String?) {
+        guard !snapshots.isEmpty else { return }
+        // Sandbox / TestFlight purchases are not reported, as on the StoreKit 2 path.
+        if self.isSandboxReceipt() { return }
 
         self.queue.async {
             var storedAny = false
@@ -246,6 +297,11 @@ extension ASATools: SKPaymentTransactionObserver {
                 self.scheduleSyncPurchasedEvents()
             }
         }
+    }
+
+    /// The receipt of a sandbox or TestFlight build has this file name (iOS and its derivatives).
+    private func isSandboxReceipt() -> Bool {
+        return Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt"
     }
 
     @discardableResult
@@ -642,10 +698,21 @@ extension ASATools: SKPaymentTransactionObserver {
     }
 
     private func savePurchaseEvents() {
-        guard let data = try? JSONEncoder().encode(self.purchasedEvents) else {
+        guard let data = try? JSONEncoder().encode(self.purchasedEvents.map { $0.withoutReceipt() }) else {
             return
         }
         
         UserDefaults.standard.set(data, forKey: ASATools.purchaseEvents)
     }
+}
+
+/// Plain values read from an `SKPaymentTransaction` on StoreKit's callback thread.
+private struct StoreKit1TransactionSnapshot {
+    /// The transaction's own ID (a renewal's ID differs from its subscription's original ID).
+    let ownTransactionId: String
+    /// The original transaction ID when StoreKit 1 provides it, otherwise `ownTransactionId`.
+    let transactionId: String
+    let productIdentifier: String
+    let transactionDate: Date
+    let isInitialTransaction: Bool
 }

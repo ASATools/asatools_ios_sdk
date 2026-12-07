@@ -11,7 +11,7 @@ struct ASAToolsPurchaseEvent: Equatable, Codable {
     let purchaseDate: Date
     let transactionId: String
     let productId: String
-    let storeKit1Receipt: String?
+    private(set) var storeKit1Receipt: String?
     let storeKit2JSON: String?
     let countryCode: String?
     var synced: Bool
@@ -61,6 +61,15 @@ struct ASAToolsPurchaseEvent: Equatable, Codable {
                                      countryCode: self.countryCode,
                                      synced: true,
                                      rejectionCount: self.rejectionCount)
+    }
+
+    /// The event without the StoreKit 1 receipt, for persisting. The receipt can be hundreds of KB and
+    /// every unsynced event would store its own copy; the current receipt is re-read from disk after
+    /// launch before any StoreKit 1 event is uploaded, so the stored copy is never needed.
+    func withoutReceipt() -> ASAToolsPurchaseEvent {
+        var result = self
+        result.storeKit1Receipt = nil
+        return result
     }
 
     func dictionaryRepresentation() -> [String: AnyHashable] {

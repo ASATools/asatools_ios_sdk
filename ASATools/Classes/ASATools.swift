@@ -20,6 +20,8 @@ public class ASATools: NSObject {
     internal static let userIdDefaultsKey = "asa_attribution_user_id"
     internal static let newUserIdDefaultsKey = "asa_attribution_new_user_id"
     internal static let userIdKnownToServerDefaultsKey = "asa_attribution_user_id_known_to_server"
+    internal static let userIdSyncRejectedIdDefaultsKey = "asa_attribution_user_id_sync_rejected_id"
+    internal static let userIdSyncRejectionsDefaultsKey = "asa_attribution_user_id_sync_rejections"
     internal static let purchaseEvents = "asa_attribution_purchase_events"
     internal static let retentionRate = "asa_attribution_retention_rate"
     private static let invalidApplicationTokenDefaultsKey = "asa_attribution_invalid_application_token"
@@ -34,9 +36,13 @@ public class ASATools: NSObject {
 
     internal let queue = DispatchQueue(label: "asatools", qos: .utility)
     /// Guards the user ID keys in UserDefaults: the public `userID` is used from any thread.
-    internal let userIdLock = NSLock()
+    /// Recursive: `UserDefaults.didChangeNotification` is posted synchronously on the writing thread,
+    /// so an observer that reads `userID` re-enters the lock while it is held.
+    internal let userIdLock = NSRecursiveLock()
     internal var isSyncingPurchases: Bool = false
     internal var isSyncingUserId: Bool = false
+    /// True while the attribution request is in flight: it registers the user ID with the server.
+    internal var isAttributing: Bool = false
     internal var userIdSyncAttempts = 0
     internal var userIdSyncNotBefore: Date?
     internal var apiToken: String? = nil
@@ -59,8 +65,8 @@ public class ASATools: NSObject {
     internal let maxPurchaseRejections = 10
     internal lazy var purchasedEvents: [ASAToolsPurchaseEvent] = {
         let stored = getPurchaseEvents() ?? []
-        // Earlier versions kept the full receipt in every synced event; drop it once.
-        let compacted = stored.map { $0.synced ? $0.syncedWithoutPayload() : $0 }
+        // Earlier versions persisted the full receipt in every event; drop it once.
+        let compacted = stored.map { $0.synced ? $0.syncedWithoutPayload() : $0.withoutReceipt() }
         if compacted != stored, let data = try? JSONEncoder().encode(compacted) {
             UserDefaults.standard.set(data, forKey: ASATools.purchaseEvents)
         }
@@ -198,6 +204,12 @@ public class ASATools: NSObject {
         }
     }
 
+    /// Starts the library: attributes the install (once per install) and uploads purchases.
+    ///
+    /// - Parameter completion: called on the main queue with the attribution result. It is called
+    ///   only by the call that actually performs attribution: not on later launches once attribution
+    ///   has completed (store the result yourself if you need it again), and not for repeated calls
+    ///   within the same launch, whose token is ignored.
     @objc public func attribute(apiToken: String,
                           completion: ((_ response: AttributionResponse?, _ error: Error?) -> ())? = nil) {
         if apiToken.count != 36 {
@@ -224,24 +236,28 @@ public class ASATools: NSObject {
                 return
             }
 
-            if self.syncNewUserIdIfNeeded(completion: { _ in
-                self.attribute(apiToken: apiToken, completion: completion)
-            }) {
+            if self.attributionCompleted {
+                #if DEBUG
+                print("ASATools: attribution already completed")
+                #endif
+                // A pending user ID change goes first; its completion resumes the purchase sync.
+                if !self.syncNewUserIdIfNeeded(completion: { _ in self.scheduleSyncPurchasedEvents() }) {
+                    self.scheduleSyncPurchasedEvents()
+                }
                 return
             }
 
             // Purchases observed before attribution finishes still need to upload.
             self.scheduleSyncPurchasedEvents()
 
-            if self.attributionCompleted {
-                #if DEBUG
-                print("ASATools: loading stored attribution")
-                #endif
-                return
-            }
-
             if #available(iOS 14.3, macOS 11.1, *) {
+                self.isAttributing = true
                 self.attributeWith(apiToken: apiToken) { response, error in
+                    self.isAttributing = false
+                    if response != nil {
+                        // The server now knows this user, so earlier update_user_id rejections are stale.
+                        self.resetUserIdSyncRejections()
+                    }
                     self.scheduleSyncPurchasedEvents()
                     
                     DispatchQueue.main.async {
@@ -309,24 +325,34 @@ public class ASATools: NSObject {
         request.httpBody = Data(token.utf8)
         URLSession.shared.dataTask(with: request) { data, response, error in
             self.queue.async {
-                if let error = error {
-                    completion(nil, ASAToolsErrorCodes.errorResponseFromAppleAttribution.error(message: "error response: \(error.localizedDescription)"))
-                    return
-                }
-                
-                guard let httpResponse = response as? HTTPURLResponse else {
-                    completion(nil, ASAToolsErrorCodes.errorResponseFromAppleAttribution.error(message: "response type: \(String(describing: type(of: response))) data: \(String(data: data ?? Data(), encoding: .utf8) ?? "none")"))
-                    return
-                }
-
-                if httpResponse.statusCode != 200 && self.appleAttributionRequestsAttempts > 0 {
+                let statusCode = (response as? HTTPURLResponse)?.statusCode
+                // 400 means the token is invalid: the same token will never succeed. Transport errors,
+                // 404 (attribution not available yet) and 5xx are worth retrying.
+                let retryable = error != nil || statusCode == nil || (statusCode != 200 && statusCode != 400)
+                if retryable && self.appleAttributionRequestsAttempts > 0 {
                     self.appleAttributionRequestsAttempts -= 1
                     self.queue.asyncAfter(deadline: DispatchTime.now() + self.appleAttributionRequestDelay) {
                         self.attributeASAToken(token, completion: completion)
                     }
                     return
                 }
-                
+
+                if let error = error {
+                    completion(nil, ASAToolsErrorCodes.errorResponseFromAppleAttribution.error(message: "error response: \(error.localizedDescription)"))
+                    return
+                }
+
+                guard let httpResponse = response as? HTTPURLResponse else {
+                    completion(nil, ASAToolsErrorCodes.errorResponseFromAppleAttribution.error(message: "response type: \(String(describing: type(of: response))) data: \(String(data: data ?? Data(), encoding: .utf8) ?? "none")"))
+                    return
+                }
+
+                // An error body is not an attribution record.
+                guard httpResponse.statusCode == 200 else {
+                    completion(nil, ASAToolsErrorCodes.errorResponseFromAppleAttribution.error(message: "status code: \(httpResponse.statusCode)"))
+                    return
+                }
+
                 guard let data = data,
                       let result = try? JSONSerialization.jsonObject(with: data, options: [])
                         as? [String: AnyHashable] else {
